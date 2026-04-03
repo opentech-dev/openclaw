@@ -75,6 +75,12 @@ import { resolveGlobalLane, resolveSessionLane } from "./lanes.js";
 import { log } from "./logger.js";
 import { resolveModelAsync } from "./model.js";
 import { runEmbeddedAttempt } from "./run/attempt.js";
+import { runClaudeSdkAttempt } from "../claude-sdk-executor/index.js";
+import {
+  runPlanner,
+  formatPlanAsSystemPrompt,
+  runEvaluator,
+} from "../openclaw-executor/index.js";
 import { createFailoverDecisionLogger } from "./run/failover-observation.js";
 import type { RunEmbeddedPiAgentParams } from "./run/params.js";
 import { buildEmbeddedRunPayloads } from "./run/payloads.js";
@@ -841,6 +847,63 @@ export async function runEmbeddedPiAgent(
       // repeated initialization/connection overhead per attempt.
       ensureContextEnginesInitialized();
       const contextEngine = await resolveContextEngine(params.config);
+
+      // ── Claude executor short-circuit ──
+      // When executor="claude", bypass the openclaw-executor retry loop entirely.
+      // Claude SDK handles its own retries, compaction, and tool dispatch.
+      if (params.executor === "claude") {
+        const sdkStarted = Date.now();
+        log.info(
+          `[claude] Using Claude SDK executor for run=${params.runId} session=${params.sessionId}`,
+        );
+        try {
+          const { fileURLToPath } = await import("node:url");
+          const { dirname, join } = await import("node:path");
+          const __filename = fileURLToPath(import.meta.url);
+          const __dirname = dirname(__filename);
+          const mcpBridgeServerPath = join(
+            __dirname,
+            "..",
+            "claude-sdk-executor",
+            "mcp-bridge-server.js",
+          );
+
+          const sdkResult = await runClaudeSdkAttempt(
+            params,
+            [],
+            mcpBridgeServerPath,
+            process.env.OPENAI_API_KEY,
+          );
+
+          log.info(
+            `[claude] Attempt complete: ${Date.now() - sdkStarted}ms, ` +
+              `tools_tracked=${sdkResult.hookState.toolTrace.length}`,
+          );
+          return sdkResult.result;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          log.error(`[claude] Fatal error: ${message}`);
+          return {
+            payloads: [
+              {
+                text: `Claude executor error: ${message}`,
+                isError: true,
+              },
+            ],
+            meta: {
+              durationMs: Date.now() - sdkStarted,
+              agentMeta: {
+                sessionId: params.sessionId,
+                provider: "anthropic",
+                model: "claude-sonnet-4-20250514",
+              },
+            },
+          };
+        } finally {
+          await contextEngine.dispose?.();
+        }
+      }
+
       try {
         // When the engine owns compaction, compactEmbeddedPiSessionDirect is
         // bypassed. Fire lifecycle hooks here so recovery paths still notify
@@ -890,6 +953,15 @@ export async function runEmbeddedPiAgent(
         let authRetryPending = false;
         // Hoisted so the retry-limit error path can use the most recent API total.
         let lastTurnTotal: number | undefined;
+
+        // ── openclaw-executor state ──
+        // Planner output (computed once, reused across retries).
+        let openclawPlan: Awaited<ReturnType<typeof runPlanner>> | null = null;
+        // Evaluator feedback history for loop-breaking detection.
+        const openclawEvalFeedback: string[] = [];
+        const openclawEvalQualities: number[] = [];
+        const OPENCLAW_MAX_EVAL_RETRIES = 2;
+
         while (true) {
           if (runLoopIterations >= MAX_RUN_LOOP_ITERATIONS) {
             const message =
@@ -931,6 +1003,42 @@ export async function runEmbeddedPiAgent(
 
           const prompt =
             provider === "anthropic" ? scrubAnthropicRefusalMagic(params.prompt) : params.prompt;
+
+          // ── openclaw-executor: planner injection ──
+          // Run planner on first iteration; append plan to extraSystemPrompt.
+          // Always active — claude executor short-circuits before this loop.
+          let enhancedExtraSystemPrompt = params.extraSystemPrompt;
+          if (!openclawPlan) {
+            const openaiKey = process.env.OPENAI_API_KEY;
+            if (openaiKey) {
+              openclawPlan = await runPlanner(prompt, openaiKey);
+              const planBlock = formatPlanAsSystemPrompt(openclawPlan);
+              enhancedExtraSystemPrompt = enhancedExtraSystemPrompt
+                ? `${enhancedExtraSystemPrompt}\n\n${planBlock}`
+                : planBlock;
+              log.info(
+                `[openclaw-executor] Planner: complexity=${openclawPlan.complexity} lang=${openclawPlan.detected_language}`,
+              );
+            }
+          } else {
+            const planBlock = formatPlanAsSystemPrompt(openclawPlan);
+            enhancedExtraSystemPrompt = enhancedExtraSystemPrompt
+              ? `${enhancedExtraSystemPrompt}\n\n${planBlock}`
+              : planBlock;
+          }
+          if (openclawEvalFeedback.length > 0) {
+            const feedbackBlock = [
+              "## Evaluator Feedback (from previous attempt)",
+              ...openclawEvalFeedback.map(
+                (fb, i) => `Iteration ${i + 1}: ${fb}`,
+              ),
+              "",
+              "Please address the feedback above and improve your response.",
+            ].join("\n");
+            enhancedExtraSystemPrompt = enhancedExtraSystemPrompt
+              ? `${enhancedExtraSystemPrompt}\n\n${feedbackBlock}`
+              : feedbackBlock;
+          }
 
           const attempt = await runEmbeddedAttempt({
             sessionId: params.sessionId,
@@ -999,7 +1107,7 @@ export async function runEmbeddedPiAgent(
             onReasoningEnd: params.onReasoningEnd,
             onToolResult: params.onToolResult,
             onAgentEvent: params.onAgentEvent,
-            extraSystemPrompt: params.extraSystemPrompt,
+            extraSystemPrompt: enhancedExtraSystemPrompt,
             inputProvenance: params.inputProvenance,
             streamParams: params.streamParams,
             ownerNumbers: params.ownerNumbers,
@@ -1803,6 +1911,45 @@ export async function runEmbeddedPiAgent(
                 messagingToolSentTargets: attempt.messagingToolSentTargets,
                 successfulCronAdds: attempt.successfulCronAdds,
               };
+            }
+          }
+
+          // ── openclaw-executor: post-execution evaluator ──
+          // Always active — claude executor short-circuits before this loop.
+          // Only for successful, non-aborted runs with actual text payloads.
+          if (
+            !aborted &&
+            !timedOut &&
+            payloads.length > 0 &&
+            openclawEvalFeedback.length < OPENCLAW_MAX_EVAL_RETRIES
+          ) {
+            const openaiKey = process.env.OPENAI_API_KEY;
+            const answerText = payloads
+              .filter((p) => p.text && !p.isError)
+              .map((p) => p.text)
+              .join("\n\n");
+            const isSimple = openclawPlan?.complexity === "simple";
+
+            if (openaiKey && answerText.trim() && !isSimple) {
+              const evalDecision = await runEvaluator({
+                originalPrompt: params.prompt,
+                agentAnswer: answerText,
+                previousFeedback: openclawEvalFeedback,
+                previousQualities: openclawEvalQualities,
+                openaiApiKey: openaiKey,
+              });
+
+              log.info(
+                `[openclaw-executor] Evaluator: quality=${evalDecision.evaluation.quality} ` +
+                  `shouldRetry=${evalDecision.shouldRetry} ` +
+                  `iteration=${openclawEvalFeedback.length + 1}/${OPENCLAW_MAX_EVAL_RETRIES}`,
+              );
+
+              if (evalDecision.shouldRetry) {
+                openclawEvalFeedback.push(evalDecision.feedbackForRetry);
+                openclawEvalQualities.push(evalDecision.evaluation.quality);
+                continue;
+              }
             }
           }
 

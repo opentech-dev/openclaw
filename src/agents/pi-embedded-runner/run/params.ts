@@ -129,4 +129,10 @@ export type RunEmbeddedPiAgentParams = {
    * where transient service pressure is often model-scoped.
    */
   allowTransientCooldownProbe?: boolean;
+  /**
+   * Executor backend for this run.
+   * - "openclaw-executor" (default): pi-coding-agent with planner (pre) + evaluator (post)
+   * - "claude": Claude Agent SDK's query() with MCP bridge + planner/evaluator/tracker hooks
+   */
+  executor?: "claude" | "openclaw-executor";
 };

@@ -12,10 +12,7 @@
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-} from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { AnyAgentTool } from "../pi-tools.types.js";
 
 export interface McpToolDefinition {
@@ -28,7 +25,8 @@ export interface McpToolDefinition {
  * Convert an AnyAgentTool into an MCP tool definition object.
  */
 export function toolToMcpDefinition(tool: AnyAgentTool): McpToolDefinition {
-  const schema = tool.inputSchema ?? tool.parameters ?? {};
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const schema = (tool as any).inputSchema ?? tool.parameters ?? {};
   return {
     name: tool.name,
     description: tool.description ?? `OpenClaw tool: ${tool.name}`,
@@ -73,7 +71,10 @@ export async function startMcpBridgeServer(tools: AnyAgentTool[]): Promise<void>
     }
 
     try {
-      const result = await tool.call(args ?? {});
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const result = await (tool.execute
+        ? tool.execute("id", args ?? {})
+        : (tool as any).call(args ?? {}));
       const text = typeof result === "string" ? result : JSON.stringify(result, null, 2);
       return { content: [{ type: "text", text }] };
     } catch (err) {
